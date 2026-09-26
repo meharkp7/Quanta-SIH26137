@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
-import { ChevronDown, MessageCircleQuestion, Send, Sparkles } from "lucide-react";
+import { ChevronDown, MessageCircleQuestion, RotateCcw, Send, Sparkles } from "lucide-react";
 import { postJson, SOLVE_TIMEOUT_MS } from "@/api";
 import { useQuanta } from "./store";
 
@@ -31,27 +31,60 @@ const GREETING: Message = {
   text: "Hi — I read the numbers your experiments actually produced and explain them in plain English. Ask me anything you just ran.",
 };
 
+// The conversation itself is memory too: it survives closing the panel and
+// refreshing the page, so follow-up questions still make sense.
+const CHAT_KEY = "quanta.chat.v1";
+const MAX_KEPT_MESSAGES = 40;
+
+function readMessages(): Message[] {
+  try {
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(CHAT_KEY) || "[]");
+    if (Array.isArray(parsed) && parsed.length) {
+      const usable = parsed.filter(
+        (item): item is Message =>
+          !!item && typeof item === "object" && typeof (item as Message).text === "string"
+          && ["user", "assistant"].includes((item as Message).role),
+      );
+      if (usable.length) return usable;
+    }
+  } catch {
+    /* unreadable or blocked storage — fall back to the greeting */
+  }
+  return [GREETING];
+}
+
 /**
  * Floating experiment assistant.
  *
  * The page never invents prose: it ships the live context (solve, benchmark,
- * what-if delta, forecast metrics, fleet) to `POST /api/assistant/ask`, which
- * computes grounded facts locally and lets Groq turn those exact numbers into
- * 2–5 plain sentences. When Groq is unreachable the same facts are rendered
- * locally, so the panel keeps working offline.
+ * what-if delta, forecast metrics, fleet) plus this session's run history and
+ * the earlier questions to `POST /api/assistant/ask`, which computes grounded
+ * facts locally and lets Groq turn those exact numbers into 2–5 plain
+ * sentences. When Groq is unreachable the same facts are rendered locally,
+ * so the panel keeps working offline. The transcript and the run history are
+ * both kept in sessionStorage, so a refresh does not erase the memory.
  */
 export function Chatbot() {
   const location = useLocation();
-  const { graph, solve, config, scenarioId, results } = useQuanta();
+  const { graph, solve, config, scenarioId, results, runs } = useQuanta();
 
   const [open, setOpen] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([GREETING]);
+  const [messages, setMessages] = useState<Message[]>(readMessages);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<AssistantStatus | null>(null);
   const [error, setError] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Keep the transcript so the assistant can be asked a follow-up next time.
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(CHAT_KEY, JSON.stringify(messages.slice(-MAX_KEPT_MESSAGES)));
+    } catch {
+      /* storage blocked — the transcript then lives in memory only */
+    }
+  }, [messages]);
 
   // Which backend path will answer — checked once when the panel opens.
   useEffect(() => {
@@ -94,6 +127,8 @@ export function Chatbot() {
     if (results.compare) ctx.compare = results.compare;
     if (results.whatif) ctx.whatif = results.whatif;
     if (results.forecast) ctx.forecast = results.forecast;
+    // Run-to-run memory: every solve, benchmark and what-if kept this session.
+    if (runs.length) ctx.history = runs;
 
     const vehicles = solve
       ? solve.evaluation.vehicles.map((vehicle) => ({
@@ -113,21 +148,22 @@ export function Chatbot() {
     if (vehicles.length) ctx.fleet = { vehicles };
 
     return ctx;
-  }, [section, scenarioId, config.method, solve, graph, results]);
+  }, [section, scenarioId, config.method, solve, graph, results, runs]);
 
   // Suggestions reflect what is actually in context, so a chip never points at
   // data the page does not have yet.
   const suggestions = useMemo(() => {
-    const list: string[] = ["What is this page doing?", "Summarise my latest run"];
+    const list: string[] = [];
+    if (runs.length >= 2) list.push("What changed since my first run?");
     if (results.compare) {
-      list.unshift("What difference came between ALNS and QPSO?");
+      list.push("What difference came between ALNS and QPSO?");
       list.push("Which algorithm performed best?");
     }
     if (results.whatif) list.push("What did this disruption cost us?");
     if (results.forecast) list.push("How accurate is the forecast?");
     if (solve) list.push("Is my plan feasible?");
-    return list.slice(0, 4);
-  }, [results.compare, results.whatif, results.forecast, solve]);
+    return [...new Set([...list, "What is this page doing?", "Summarise my latest run"])].slice(0, 4);
+  }, [results.compare, results.whatif, results.forecast, solve, runs.length]);
 
   // Keep the newest message in view.
   useEffect(() => {
@@ -144,9 +180,15 @@ export function Chatbot() {
       setMessages((current) => [...current, { role: "user", text: message }]);
       setBusy(true);
       try {
+        // Only earlier turns travel with the question — the current one is
+        // already sent as `message`, so the analyser never sees it twice.
+        const conversation = messages
+          .filter((item) => item.role === "user")
+          .slice(-3)
+          .map((item) => ({ role: item.role, text: item.text }));
         const response = await postJson<AskResponse>(
           "/api/assistant/ask",
-          { message, context },
+          { message, context: { ...context, conversation } },
           SOLVE_TIMEOUT_MS + 15000,
         );
         setMessages((current) => [
@@ -160,7 +202,7 @@ export function Chatbot() {
         inputRef.current?.focus();
       }
     },
-    [busy, context],
+    [busy, context, messages],
   );
 
   return (
@@ -192,6 +234,18 @@ export function Chatbot() {
                     : "checking connection…"}
               </small>
             </div>
+            <button
+              type="button"
+              className="q-icon-btn"
+              aria-label="Forget this conversation"
+              title="Forget this conversation — the run history stays"
+              onClick={() => {
+                setMessages([GREETING]);
+                setError("");
+              }}
+            >
+              <RotateCcw size={15} />
+            </button>
             <button type="button" className="q-icon-btn" aria-label="Collapse assistant" onClick={() => setOpen(false)}>
               <ChevronDown size={16} />
             </button>
@@ -231,6 +285,9 @@ export function Chatbot() {
             <p className="q-chat-note error">{error}</p>
           ) : (
             <p className="q-chat-note">
+              {runs.length
+                ? `I remember ${runs.length} run${runs.length === 1 ? "" : "s"} from this session, so ask what changed between them. `
+                : ""}
               Answers are built from live page data — never from a fixed script.
             </p>
           )}

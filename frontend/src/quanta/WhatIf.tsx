@@ -68,7 +68,7 @@ export function WhatIf() {
     setError("");
     setBusy("replan");
     try {
-      const result = await runSolve({ label: "Replanning with scenario…" });
+      const result = await runSolve({ label: "Replanning with scenario…", historyLabel: "Replanned route" });
       if (!result) throw new Error("Replan did not return a plan.");
       setBaseline(null);
       setDisrupted(null);

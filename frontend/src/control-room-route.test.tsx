@@ -103,9 +103,15 @@ describe("quanta sections (workspace entry, live backend)", () => {
 
       // ── Section 2: DASHBOARD / LIVE OPERATIONS ─────────────────────────
       await waitFor(() => text().includes("DASHBOARD / LIVE OPERATIONS"), 60000, "section 2 heading");
-      await waitFor(() => !!document.querySelector('select[aria-label="Scenario"]'), 60000, "scenario select");
-      const scenario = document.querySelector('select[aria-label="Scenario"]') as HTMLSelectElement;
-      expect(Array.from(scenario.options).some((o) => o.value === "DELHI_CNP")).toBe(true);
+      // The catalog fetch lands after the <select> renders, so wait for the
+      // option itself — the control alone races the response.
+      await waitFor(
+        () => Array.from(
+          (document.querySelector('select[aria-label="Scenario"]') as HTMLSelectElement | null)?.options || [],
+        ).some((option) => option.value === "DELHI_CNP"),
+        60000,
+        "Delhi scenario option",
+      );
       await waitFor(() => text().includes("Optimization Controls"), 30000, "optimization controls");
       await waitFor(() => text().includes("Vehicles deployed"), 30000, "KPI row");
       expect(!!findButton("Solve Routes")).toBe(true);

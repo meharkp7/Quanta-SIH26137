@@ -51,6 +51,27 @@ export type SharedResults = {
   } | null;
 };
 
+/**
+ * One experiment on record — the assistant's run-to-run memory, so it can
+ * answer "what changed between my first and second run?" with real numbers
+ * instead of only ever seeing the latest result.
+ */
+export type RunRecord = {
+  /** 1-based run number, kept even when older runs are dropped. */
+  n: number;
+  /** ISO timestamp of when the run finished. */
+  at: string;
+  kind: "solve" | "compare" | "whatif";
+  label: string;
+  scenario: string;
+  method?: string;
+  objective?: number;
+  distance_m?: number;
+  time_s?: number;
+  elapsed_s?: number;
+  feasible?: boolean;
+};
+
 type QuantaStore = {
   ready: boolean;
   error: string;
@@ -80,6 +101,8 @@ type QuantaStore = {
     adopt?: boolean;
     quiet?: boolean;
     label?: string;
+    /** Label used when this run joins the assistant's run history. */
+    historyLabel?: string;
   }) => Promise<SolveResult | null>;
   /** True once the what-if section has run a replan (highlights the rail). */
   replanned: boolean;
@@ -87,6 +110,9 @@ type QuantaStore = {
   /** Cross-section results shared with the experiment assistant. */
   results: SharedResults;
   publishResults: (patch: Partial<SharedResults>) => void;
+  /** Every run kept for the assistant, oldest first. */
+  runs: RunRecord[];
+  recordRun: (entry: Omit<RunRecord, "n" | "at" | "scenario">) => void;
 };
 
 const Context = createContext<QuantaStore | null>(null);
@@ -95,6 +121,20 @@ const DEFAULT_METHOD = "qpso";
 
 // Backend snapshot limits (app/workspace.py) — mirrored for honest client checks.
 const LIMITS = { nodes: [2, 5000], edges: [1, 15000], requests: [1, 200], fleet: [1, 50] } as const;
+
+// Run history the assistant can recall; kept in sessionStorage so a refresh
+// does not silently wipe the memory it answers from.
+const RUNS_KEY = "quanta.runs.v1";
+const MAX_RUNS = 20;
+
+function readRuns(): RunRecord[] {
+  try {
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(RUNS_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed.filter((item): item is RunRecord => !!item && typeof item === "object") : [];
+  } catch {
+    return []; // storage blocked (private mode) — memory then lives in state only
+  }
+}
 
 function resizeFleet(graph: Graph, size: number, capacity: number) {
   const base = graph.fleet.length ? graph.fleet : [{ id: "V1", capacity: 1, depot: graph.nodes[0]?.id || "N0" }];
@@ -121,6 +161,7 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
   const [solveNote, setSolveNote] = useState("");
   const [replanned, setReplanned] = useState(false);
   const [results, setResults] = useState<SharedResults>({});
+  const [runs, setRuns] = useState<RunRecord[]>(readRuns);
   const [config, setConfig] = useState<ScenarioConfig>({
     method: DEFAULT_METHOD,
     fleetSize: 0,
@@ -134,6 +175,15 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
   });
   const { push: toast } = useToast();
   const graphSeq = useRef(0);
+
+  // Remember every run for the assistant (capped so the payload stays small).
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(RUNS_KEY, JSON.stringify(runs));
+    } catch {
+      /* storage blocked — the in-memory history still works */
+    }
+  }, [runs]);
 
   // ── Scenario catalog: pick a real Delhi map first (matches the demo) ─────
   useEffect(() => {
@@ -168,6 +218,7 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
         setSolve(null);
         setReplanned(false);
         setResults({});
+        setRuns([]);
         setConfig((current) => ({
           ...current,
           fleetSize: current.fleetSize || next.fleet.length,
@@ -267,6 +318,19 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
     [config, graph, scopes],
   );
 
+  // Appends one experiment to the assistant's run-to-run memory.
+  const recordRun = useCallback((entry: Omit<RunRecord, "n" | "at" | "scenario">) => {
+    setRuns((current) => {
+      const last = current[current.length - 1];
+      // Effects can fire twice in development; skip only an immediate repeat
+      // of an identical result (same tick), never a genuine re-run later on.
+      if (last && last.kind === entry.kind && last.label === entry.label && last.objective === entry.objective
+        && Date.now() - Date.parse(last.at) < 2000) return current;
+      const run: RunRecord = { ...entry, n: (last?.n || 0) + 1, at: new Date().toISOString(), scenario: scenarioId };
+      return [...current, run].slice(-MAX_RUNS);
+    });
+  }, [scenarioId]);
+
   const runSolve = useCallback(
     async (options?: {
       patch?: Partial<ScenarioConfig>;
@@ -274,6 +338,7 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
       adopt?: boolean;
       quiet?: boolean;
       label?: string;
+      historyLabel?: string;
     }): Promise<SolveResult | null> => {
       if (!graph) return null;
       setSolving(true);
@@ -296,6 +361,21 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
         }
         const result = await postJson<SolveResult>("/api/workspace/solve", request, SOLVE_TIMEOUT_MS);
         if (options?.adopt !== false) setSolve(result);
+        // Only plans the page actually shows join the history, so the
+        // assistant compares real decisions rather than throwaway probes.
+        if (options?.adopt !== false) {
+          recordRun({
+            kind: "solve",
+            label: options?.historyLabel
+              || (options?.baseline ? "Baseline solve (no disruption)" : `${result.method} solve`),
+            method: result.method,
+            objective: result.evaluation.objective,
+            distance_m: result.evaluation.distance_m,
+            time_s: result.evaluation.time_s,
+            elapsed_s: result.elapsed_s,
+            feasible: result.evaluation.feasible,
+          });
+        }
         if (!options?.quiet) {
           if (result.evaluation.feasible) {
             toast({
@@ -324,14 +404,37 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
         setSolveNote("");
       }
     },
-    [graph, snapshot, toast],
+    [graph, snapshot, toast, recordRun],
   );
 
   const adoptSolve = useCallback((result: SolveResult | null) => setSolve(result), []);
 
   const publishResults = useCallback((patch: Partial<SharedResults>) => {
     setResults((current) => ({ ...current, ...patch }));
-  }, []);
+    // A benchmark and a what-if are experiments in their own right, so they
+    // join the run history too (what-if deltas are already in `results`).
+    const rows = Array.isArray(patch.compare?.rows) ? (patch.compare.rows as Record<string, unknown>[]) : [];
+    if (rows.length) {
+      const scored = rows
+        .filter((row) => typeof row.objective === "number")
+        .sort((a, b) => (a.objective as number) - (b.objective as number));
+      recordRun({
+        kind: "compare",
+        label: `Benchmark · ${rows.length} methods`,
+        method: typeof scored[0]?.method === "string" ? scored[0].method : undefined,
+        objective: typeof scored[0]?.objective === "number" ? scored[0].objective : undefined,
+        feasible: rows.every((row) => row.feasible === true),
+      });
+    } else if (patch.whatif) {
+      recordRun({
+        kind: "whatif",
+        label: "What-if · baseline vs disrupted",
+        objective: patch.whatif.disrupted?.objective ?? patch.whatif.baseline?.objective,
+        distance_m: patch.whatif.disrupted?.total_distance_m,
+        time_s: patch.whatif.disrupted?.total_time_s,
+      });
+    }
+  }, [recordRun]);
 
   const value: QuantaStore = {
     ready,
@@ -358,6 +461,8 @@ export function QuantaProvider({ children }: { children: ReactNode }) {
     markReplanned: () => setReplanned(true),
     results,
     publishResults,
+    runs,
+    recordRun,
   };
 
   return <Context.Provider value={value}>{children}</Context.Provider>;

@@ -148,8 +148,8 @@ class AssistantAskRequest(BaseModel):
     message: str = Field(min_length=1, description="Free-form question about the current experiment.")
     context: dict = Field(
         default_factory=dict,
-        description="Live page state (section, solve, compare, whatif, forecast, fleet); "
-        "free-form, the assistant computes its facts from it.",
+        description="Live page state (section, solve, compare, whatif, forecast, fleet, "
+        "history of runs, earlier questions); free-form, the assistant computes its facts from it.",
     )
 
 
