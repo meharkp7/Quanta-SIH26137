@@ -1,5 +1,14 @@
 # Step 14 results
 
+> **Documentation audit note.** This page records a historical six-episode
+> SUMO pilot. The source artifact for the 540/747-label coverage table below is
+> not committed to the repository, so the 52.1% held-out figure is retained as
+> a historical result but is not independently reproducible from the current
+> tree. A separate 250-episode pilot artifact reports 76.4% map-disjoint test
+> coverage, and a local v2 corpus run reports 78.2–78.4%; these are different
+> experiments and must not be combined. See
+> [`BASELINES_AND_BENCHMARKS.md`](BASELINES_AND_BENCHMARKS.md#9-forecast-layer-provenance-and-open-result).
+
 The Step 13 `forecaster_v1` was evaluated on the six real SUMO episodes
 (36 train, 9 validation, and 9 held-out test windows).  The uncertainty
 policy is split conformal calibration on validation absolute residuals; test
